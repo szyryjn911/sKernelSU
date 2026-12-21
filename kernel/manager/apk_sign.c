@@ -317,6 +317,13 @@ int get_pkg_from_apk_dir_path(char *pkg, const char *path)
 	return 0;
 }
 
+// Spoofed KernelSU-Next managers have a random package name but share the
+// signing cert of the normal KernelSU-Next build.
+bool is_spoofable_manager_apk(char *path)
+{
+	return check_v2_signature(path, 0x3e6, "79e590113c4c4c0c222978e413a5faa801666957b1212a328e46c00c69821bf7");
+}
+
 bool is_manager_apk(char *path)
 {
 	// dummy.keystore

@@ -42,14 +42,61 @@ struct uid_data {
 	char package[KSU_MAX_PACKAGE_NAME];
 };
 
+// set while no known manager package is installed: then every package is a
+// candidate, but unknown ones only pass with the KernelSU-Next signing cert
+static bool scan_unknown_pkgs;
+
+static bool is_known_manager_pkg(const char *pkg)
+{
+	return test_extra_pkgs(pkg) || strncmp(pkg, KSU_PACKAGE_NAME, KSU_MAX_PACKAGE_NAME) == 0;
+}
+
+// /data/app/XXXXX/<PACKAGE_NAME>-YYY/base.apk -> <PACKAGE_NAME>
+static noinline int get_manager_pkg(const char *apk, char *pkg)
+{
+	char dir_path[DATA_PATH_LEN];
+	char *last_slash;
+
+	strscpy(dir_path, apk, sizeof(dir_path));
+	last_slash = strrchr(dir_path, '/');
+	if (last_slash)
+		*last_slash = '\0'; // strip /base.apk
+
+	return get_pkg_from_apk_dir_path(pkg, dir_path);
+}
+
+static noinline bool verify_manager_candidate(char *apk)
+{
+	char pkg[KSU_MAX_PACKAGE_NAME];
+	bool known, ok;
+
+	if (get_manager_pkg(apk, pkg) < 0)
+		return false;
+
+	known = is_known_manager_pkg(pkg);
+	ok = known ? is_manager_apk(apk) : is_spoofable_manager_apk(apk);
+
+	// unknown packages are every installed app, only log the ones that matter
+	if (known || ok)
+		pr_info("Found manager base.apk at path: %s, is_manager: %d\n", apk, ok);
+
+	return ok;
+}
+
 static void crown_manager(const char *apk, struct list_head *uid_data)
 {
 	struct list_head *list = (struct list_head *)uid_data;
 	struct uid_data *np;
+	char pkg[KSU_MAX_PACKAGE_NAME];
+
+	if (get_manager_pkg(apk, pkg) < 0) {
+		pr_err("Failed to get package name from apk path: %s\n", apk);
+		return;
+	}
 
 	list_for_each_entry (np, list, list) {
-		if (test_extra_pkgs(np->package) || strncmp(np->package, KSU_PACKAGE_NAME, KSU_MAX_PACKAGE_NAME) == 0) {
-			pr_info("Crowning manager: uid=%d\n", np->uid);
+		if (strncmp(np->package, pkg, KSU_MAX_PACKAGE_NAME) == 0) {
+			pr_info("Crowning manager: %s(uid=%d)\n", pkg, np->uid);
 			ksu_set_manager_appid(np->uid);
 			break;
 		}
@@ -90,11 +137,11 @@ static bool maybe_manager_apk_dir(const char *path)
 		return false;
 	}
 
-	if (test_extra_pkgs(pkg))
+	if (is_known_manager_pkg(pkg))
 		return true;
 
-	// pkg is `<real package>`
-	return strncmp(pkg, KSU_PACKAGE_NAME, sizeof(KSU_PACKAGE_NAME)) == 0;
+	// spoofed manager (random package name): every package is a candidate, signature decides
+	return scan_unknown_pkgs;
 }
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(3,19,0)
@@ -148,7 +195,6 @@ static FILLDIR_RETURN_TYPE my_actor(MY_ACTOR_CTX_ARG, const char *name, int name
 	if (d_type == DT_REG && namelen == 8 && !memcmp(name, "base.apk", 8)) {
 		if (maybe_manager_apk_dir(my_ctx->parent_dir)) {
 			snprintf(candidate_path, DATA_PATH_LEN, "%s/%.*s", my_ctx->parent_dir, namelen, name);
-			strcpy(cached_manager_apk_path, candidate_path);
 		}
 		// As soon as we met the base.apk, we can stop
 		return FILLDIR_ACTOR_STOP;
@@ -217,22 +263,20 @@ static noinline void search_manager(const char *path, int depth, struct list_hea
 				goto skip_iterate;
 			}
 
+			candidate_path[0] = 0; // reset for this directory
 			iterate_dir(file, &ctx.ctx);
 			filp_close(file, NULL);
 
 			if (!candidate_path[0])
 				goto skip_iterate;
 
-			// As soon as we get the manager apk path, we can stop
-			stop = 1;
-
-			bool is_manager = is_manager_apk(candidate_path);
-			pr_info("Found manager base.apk at path: %s, is_manager: %d\n", candidate_path, is_manager);
-
 			// Only crown if signature verification pass
-			if (unlikely(!is_manager))
+			if (unlikely(!verify_manager_candidate(candidate_path)))
 				goto skip_iterate;
 
+			// Verified manager found, halt outer loop
+			stop = 1;
+			strcpy(cached_manager_apk_path, candidate_path);
 			crown_manager(candidate_path, uid_data);
 
 		skip_iterate:
@@ -327,7 +371,8 @@ static void throne_tracker_fn(bool prune_only)
 	uid_t manager_package_uid = KSU_INVALID_APPID;
 	bool need_rescan = false;
 	list_for_each_entry (np, &uid_list, list) {
-		if (test_extra_pkgs(np->package) || strcmp(np->package, KSU_PACKAGE_NAME) == 0) {
+		if (is_known_manager_pkg(np->package) ||
+			(ksu_is_manager_appid_valid() && np->uid == ksu_get_manager_appid())) {
 			manager_package_uid = np->uid;
 			break;
 		}
@@ -338,9 +383,12 @@ static void throne_tracker_fn(bool prune_only)
 		if (ksu_is_manager_appid_valid()) {
 			pr_info("manager is uninstalled, invalidate it!\n");
 			ksu_invalidate_manager_uid();
-			goto prune;
 		}
+		// no known manager package installed: look for a spoofed one (random package name)
+		scan_unknown_pkgs = true;
+		need_rescan = true;
 	} else {
+		scan_unknown_pkgs = false;
 		if (!ksu_is_manager_appid_valid()) {
 			need_rescan = true;
 		} else if (unlikely(np->uid != ksu_get_manager_appid())) {
